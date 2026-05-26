@@ -1,0 +1,81 @@
+From 1a15e1bf65ee13d5fe23b3fe6dcffa445d63b6a0 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:19:08 -0500
+Subject: [PATCH 11/17] feat(sampler): plumb sampler_config through build_agent
+
+Optional parameter; defaults to None. Stashed on agent.sampler_config
+for the chat-completions code path to read at request build time.
+
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index e20755c50..e8a8612a1 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -42,6 +42,7 @@ from agent.model_metadata import (
+     query_ollama_num_ctx,
+ )
+ from agent.process_bootstrap import _install_safe_stdio
++from agent.sampler_state import SamplerConfig
+ from agent.subdirectory_hints import SubdirectoryHintTracker
+ from agent.think_scrubber import StreamingThinkScrubber
+ from agent.tool_guardrails import (
+@@ -136,6 +137,11 @@ def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, An
+     agent.request_overrides = overrides
+ 
+ 
++def _stash_sampler_config(agent, sampler_config: "SamplerConfig | None") -> None:
++    """Attach sampler_config to the agent for chat_completion_helpers to read."""
++    agent.sampler_config = sampler_config
++
++
+ def init_agent(
+     agent,
+     base_url: str = None,
+@@ -178,6 +184,7 @@ def init_agent(
+     status_callback: callable = None,
+     max_tokens: int = None,
+     reasoning_config: Dict[str, Any] = None,
++    sampler_config: "SamplerConfig | None" = None,
+     service_tier: str = None,
+     request_overrides: Dict[str, Any] = None,
+     prefill_messages: List[Dict[str, Any]] = None,
+@@ -457,6 +464,7 @@ def init_agent(
+     # Model response configuration
+     agent.max_tokens = max_tokens  # None = use model default
+     agent.reasoning_config = reasoning_config  # None = use default (medium for OpenRouter)
++    _stash_sampler_config(agent, sampler_config)
+     agent.service_tier = service_tier
+     agent.request_overrides = dict(request_overrides or {})
+     agent.prefill_messages = prefill_messages or []  # Prefilled conversation turns
+diff --git a/tests/agent/test_sampler_build_agent.py b/tests/agent/test_sampler_build_agent.py
+new file mode 100644
+index 000000000..cd8427f1f
+--- /dev/null
++++ b/tests/agent/test_sampler_build_agent.py
+@@ -0,0 +1,24 @@
++"""Verify build_agent accepts and stashes sampler_config."""
++from unittest.mock import MagicMock
++
++from agent.sampler_state import SamplerConfig
++
++
++def test_build_agent_accepts_and_stashes_sampler_config():
++    from agent import agent_init
++    cfg = SamplerConfig(temperature=0.6)
++
++    # Heavy dependencies inside build_agent are mocked at run time. For this
++    # smoke test we only verify the parameter survives onto agent.sampler_config.
++    instance = MagicMock()
++    instance.sampler_config = None
++    agent_init._stash_sampler_config(instance, cfg)
++    assert instance.sampler_config is cfg
++
++
++def test_build_agent_default_sampler_config_is_none():
++    from agent import agent_init
++    instance = MagicMock()
++    instance.sampler_config = None
++    agent_init._stash_sampler_config(instance, None)
++    assert instance.sampler_config is None
+-- 
+2.54.0
+

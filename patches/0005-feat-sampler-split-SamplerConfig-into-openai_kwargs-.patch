@@ -1,0 +1,95 @@
+From c3c3e09125f53f1a604258e4a2cfb30fb059194b Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:05:30 -0500
+Subject: [PATCH 05/17] feat(sampler): split SamplerConfig into openai_kwargs +
+ extra_body
+
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index dd864faec..352b5b4ae 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -137,3 +137,33 @@ def validate_all(pairs, *, base: SamplerConfig | None = None) -> SamplerConfig:
+     merged = {f.name: getattr(base, f.name) for f in fields(SamplerConfig)}
+     merged.update(validated)
+     return SamplerConfig(**merged)
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# API conversion
++# ──────────────────────────────────────────────────────────────────────────
++
++# OpenAI SDK knows these natively. Everything else must go through extra_body
++# for the openai-python client to forward it to llama-server.
++_OPENAI_NATIVE_KEYS = {
++    "temperature", "top_p", "seed",
++    "presence_penalty", "frequency_penalty",
++}
++
++
++def to_api_kwargs(cfg: SamplerConfig) -> tuple[dict, dict]:
++    """Split a SamplerConfig into (openai_kwargs, extra_body_kwargs).
++
++    None values are omitted entirely so llama-server keeps its default.
++    """
++    openai_kw: dict = {}
++    extra_body_kw: dict = {}
++    for f in fields(SamplerConfig):
++        value = getattr(cfg, f.name)
++        if value is None:
++            continue
++        if f.name in _OPENAI_NATIVE_KEYS:
++            openai_kw[f.name] = value
++        else:
++            extra_body_kw[f.name] = value
++    return openai_kw, extra_body_kw
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 835a1a6bd..5324393d7 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -6,6 +6,7 @@ from agent.sampler_state import (
+     SamplerValidationError,
+     validate_field,
+     validate_all,
++    to_api_kwargs,
+ )
+ 
+ 
+@@ -102,3 +103,34 @@ def test_validate_all_layered_over_base():
+     assert cfg.temperature == 0.6  # preserved
+     assert cfg.top_p == 0.95       # preserved
+     assert cfg.min_p == 0.05       # added
++
++
++def test_to_api_kwargs_empty_config():
++    openai_kw, extra_body_kw = to_api_kwargs(SamplerConfig())
++    assert openai_kw == {}
++    assert extra_body_kw == {}
++
++
++def test_to_api_kwargs_openai_native_keys():
++    cfg = SamplerConfig(temperature=0.6, top_p=0.95, seed=42,
++                        presence_penalty=0.5, frequency_penalty=0.0)
++    openai_kw, extra_body_kw = to_api_kwargs(cfg)
++    assert openai_kw == {"temperature": 0.6, "top_p": 0.95, "seed": 42,
++                         "presence_penalty": 0.5, "frequency_penalty": 0.0}
++    assert extra_body_kw == {}
++
++
++def test_to_api_kwargs_llamacpp_specific_keys_go_in_extra_body():
++    cfg = SamplerConfig(top_k=20, min_p=0.05, repeat_penalty=1.1,
++                        mirostat=2, mirostat_tau=5.0)
++    openai_kw, extra_body_kw = to_api_kwargs(cfg)
++    assert openai_kw == {}
++    assert extra_body_kw == {"top_k": 20, "min_p": 0.05, "repeat_penalty": 1.1,
++                             "mirostat": 2, "mirostat_tau": 5.0}
++
++
++def test_to_api_kwargs_none_values_omitted():
++    cfg = SamplerConfig(temperature=0.6, top_k=None)
++    openai_kw, extra_body_kw = to_api_kwargs(cfg)
++    assert "top_k" not in extra_body_kw
++    assert openai_kw == {"temperature": 0.6}
+-- 
+2.54.0
+

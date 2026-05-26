@@ -1,0 +1,94 @@
+From 735a5c77a6fb483e9fe8c875e1f7edf93644a754 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:04:13 -0500
+Subject: [PATCH 04/17] feat(sampler): atomic validate_all with optional base
+ overlay
+
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index fa8312b60..dd864faec 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -4,7 +4,7 @@ See docs/plans/2026-05-26-runtime-sampler-control.md for the design.
+ """
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, fields
+ from typing import Optional
+ 
+ 
+@@ -118,3 +118,22 @@ def validate_field(name: str, raw_value) -> tuple[str, "float | int"]:
+             f"{canonical} must be in {lo}–{hi}, got {value}"
+         )
+     return canonical, value
++
++
++def validate_all(pairs, *, base: SamplerConfig | None = None) -> SamplerConfig:
++    """Validate every (name, raw) pair before constructing the config.
++
++    If any pair fails, raise SamplerValidationError; no partial state.
++    Optional `base`: start from this SamplerConfig and overlay validated pairs.
++    """
++    validated: dict = {}
++    for name, raw in pairs:
++        canonical, value = validate_field(name, raw)
++        validated[canonical] = value
++
++    if base is None:
++        return SamplerConfig(**validated)
++
++    merged = {f.name: getattr(base, f.name) for f in fields(SamplerConfig)}
++    merged.update(validated)
++    return SamplerConfig(**merged)
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index c13cdd73f..835a1a6bd 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -1,7 +1,12 @@
+ """Unit tests for agent/sampler_state.py."""
+ import pytest
+ 
+-from agent.sampler_state import SamplerConfig, SamplerValidationError, validate_field
++from agent.sampler_state import (
++    SamplerConfig,
++    SamplerValidationError,
++    validate_field,
++    validate_all,
++)
+ 
+ 
+ def test_sampler_config_is_frozen():
+@@ -71,3 +76,29 @@ def test_validate_field_unknown_param():
+ def test_validate_field_non_numeric_value():
+     with pytest.raises(SamplerValidationError):
+         validate_field("temperature", "hot")
++
++
++def test_validate_all_round_trip():
++    cfg = validate_all([("temp", "0.6"), ("top_p", "0.95"), ("top_k", "20")])
++    assert cfg.temperature == 0.6
++    assert cfg.top_p == 0.95
++    assert cfg.top_k == 20
++    assert cfg.min_p is None
++
++
++def test_validate_all_atomic_on_failure():
++    with pytest.raises(SamplerValidationError):
++        validate_all([("temp", "0.6"), ("top_p", "999"), ("top_k", "20")])
++
++
++def test_validate_all_atomic_empty_returns_empty_config():
++    cfg = validate_all([])
++    assert cfg == SamplerConfig()
++
++
++def test_validate_all_layered_over_base():
++    base = SamplerConfig(temperature=0.6, top_p=0.95)
++    cfg = validate_all([("min_p", "0.05")], base=base)
++    assert cfg.temperature == 0.6  # preserved
++    assert cfg.top_p == 0.95       # preserved
++    assert cfg.min_p == 0.05       # added
+-- 
+2.54.0
+

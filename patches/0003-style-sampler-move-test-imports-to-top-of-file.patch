@@ -1,0 +1,33 @@
+From 6b25473a72bee4d18d76e563672d68804af4074a Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:03:10 -0500
+Subject: [PATCH 03/17] style(sampler): move test imports to top of file
+
+
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 8e45e7178..c13cdd73f 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -1,5 +1,7 @@
+ """Unit tests for agent/sampler_state.py."""
+-from agent.sampler_state import SamplerConfig
++import pytest
++
++from agent.sampler_state import SamplerConfig, SamplerValidationError, validate_field
+ 
+ 
+ def test_sampler_config_is_frozen():
+@@ -44,10 +46,6 @@ def test_sampler_config_accepts_all_params():
+     assert cfg.seed == 42
+ 
+ 
+-from agent.sampler_state import validate_field, SamplerValidationError
+-import pytest
+-
+-
+ def test_validate_field_temperature_in_range():
+     assert validate_field("temperature", "0.6") == ("temperature", 0.6)
+     assert validate_field("temperature", "0.0") == ("temperature", 0.0)
+-- 
+2.54.0
+

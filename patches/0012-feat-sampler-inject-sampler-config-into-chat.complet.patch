@@ -1,0 +1,149 @@
+From ec72ead4d16709330d391b9dca6c21889f9907c4 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:21:36 -0500
+Subject: [PATCH 12/17] feat(sampler): inject sampler config into
+ chat.completions kwargs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Only when active provider is local custom (base_url is_local_endpoint).
+Per-request explicit kwargs win via setdefault — summarizer's 0.3
+temperature is preserved. Both streaming and non-streaming paths.
+
+Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>
+
+diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
+index b52bd6a1f..93a58672a 100644
+--- a/agent/chat_completion_helpers.py
++++ b/agent/chat_completion_helpers.py
+@@ -76,6 +76,36 @@ def _ra():
+ 
+ 
+ 
++def _maybe_merge_sampler(agent, api_kwargs: dict) -> None:
++    """If the active provider is local llama.cpp, merge sampler config into api_kwargs.
++
++    Per-request explicit kwargs (e.g. summarizer's temperature=0.3) win — we only
++    fill keys the caller did NOT set.
++    """
++    sampler_config = getattr(agent, "sampler_config", None)
++    if sampler_config is None:
++        return
++
++    provider_name = getattr(agent, "provider", "") or ""
++    # Prefer a full URL; fall back to hostname-only if that's what's exposed.
++    base_url = getattr(agent, "_base_url", None) \
++        or getattr(agent, "_base_url_hostname", "") \
++        or ""
++    if provider_name != "custom" or not is_local_endpoint(base_url):
++        return
++
++    from agent.sampler_state import to_api_kwargs
++    openai_kw, extra_body_kw = to_api_kwargs(sampler_config)
++
++    for k, v in openai_kw.items():
++        api_kwargs.setdefault(k, v)
++
++    if extra_body_kw:
++        existing = api_kwargs.setdefault("extra_body", {})
++        for k, v in extra_body_kw.items():
++            existing.setdefault(k, v)
++
++
+ def interruptible_api_call(agent, api_kwargs: dict):
+     """
+     Run the API call in a background thread so the main conversation loop
+@@ -188,6 +218,7 @@ def interruptible_api_call(agent, api_kwargs: dict):
+                         api_kwargs=api_kwargs,
+                     )
+                 )
++                _maybe_merge_sampler(agent, api_kwargs)
+                 result["response"] = request_client.chat.completions.create(**api_kwargs)
+         except Exception as e:
+             result["error"] = e
+@@ -1441,6 +1472,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
+         # ``request_client_holder["diag"]`` for closure access.
+         _diag = agent._stream_diag_init()
+         request_client_holder["diag"] = _diag
++        _maybe_merge_sampler(agent, stream_kwargs)
+         stream = request_client.chat.completions.create(**stream_kwargs)
+ 
+         # Capture rate limit headers from the initial HTTP response.
+diff --git a/tests/agent/test_sampler_provider_scope.py b/tests/agent/test_sampler_provider_scope.py
+new file mode 100644
+index 000000000..c2ac057e1
+--- /dev/null
++++ b/tests/agent/test_sampler_provider_scope.py
+@@ -0,0 +1,68 @@
++"""End-to-end: sampler kwargs appear iff local custom provider is active."""
++from types import SimpleNamespace
++
++from agent.sampler_state import SamplerConfig
++
++
++def _make_agent(sampler_cfg, provider_name, base_url):
++    # In real Hermes, the agent has `agent.provider` (str) plus a base URL
++    # tracked via `_base_url_hostname` or accessible from the OpenAI client.
++    # For test isolation we expose what the helper actually reads.
++    agent = SimpleNamespace()
++    agent.sampler_config = sampler_cfg
++    agent.provider = provider_name
++    agent._base_url = base_url
++    return agent
++
++
++def test_sampler_merged_for_local_custom_provider():
++    from agent.chat_completion_helpers import _maybe_merge_sampler
++    agent = _make_agent(SamplerConfig(temperature=0.6, top_k=20),
++                        provider_name="custom",
++                        base_url="http://127.0.0.1:8091/v1")
++    kwargs: dict = {}
++    _maybe_merge_sampler(agent, kwargs)
++    assert kwargs["temperature"] == 0.6
++    assert kwargs["extra_body"]["top_k"] == 20
++
++
++def test_sampler_NOT_merged_for_anthropic_provider():
++    from agent.chat_completion_helpers import _maybe_merge_sampler
++    agent = _make_agent(SamplerConfig(temperature=0.6, top_k=20),
++                        provider_name="anthropic",
++                        base_url="https://api.anthropic.com")
++    kwargs: dict = {}
++    _maybe_merge_sampler(agent, kwargs)
++    assert kwargs == {}
++
++
++def test_explicit_temperature_wins_over_sampler():
++    from agent.chat_completion_helpers import _maybe_merge_sampler
++    agent = _make_agent(SamplerConfig(temperature=0.6, top_k=20),
++                        provider_name="custom",
++                        base_url="http://127.0.0.1:8091/v1")
++    kwargs = {"temperature": 0.3}   # caller (e.g. summarizer) set this explicitly
++    _maybe_merge_sampler(agent, kwargs)
++    assert kwargs["temperature"] == 0.3  # explicit wins
++    assert kwargs["extra_body"]["top_k"] == 20  # other params still merged
++
++
++def test_sampler_NOT_merged_for_remote_custom_provider():
++    """A 'custom' provider whose base_url is NOT localhost is treated as remote."""
++    from agent.chat_completion_helpers import _maybe_merge_sampler
++    agent = _make_agent(SamplerConfig(temperature=0.6, top_k=20),
++                        provider_name="custom",
++                        base_url="https://api.example.com/v1")
++    kwargs: dict = {}
++    _maybe_merge_sampler(agent, kwargs)
++    assert kwargs == {}
++
++
++def test_no_sampler_config_is_safe():
++    from agent.chat_completion_helpers import _maybe_merge_sampler
++    agent = _make_agent(None,
++                        provider_name="custom",
++                        base_url="http://127.0.0.1:8091/v1")
++    kwargs: dict = {}
++    _maybe_merge_sampler(agent, kwargs)
++    assert kwargs == {}
+-- 
+2.54.0
+

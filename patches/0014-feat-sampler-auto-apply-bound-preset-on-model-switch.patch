@@ -1,0 +1,86 @@
+From 32b07c54c6f2d4472e6f9cb65cf245751540df80 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:30:59 -0500
+Subject: [PATCH 14/17] feat(sampler): auto-apply bound preset on /model switch
+
+When /model switches to a model alias that has a sampler binding,
+the bound preset is applied automatically. Dangling bindings (to
+deleted presets) are a no-op.
+
+diff --git a/cli.py b/cli.py
+index 7d319063e..beec5309c 100644
+--- a/cli.py
++++ b/cli.py
+@@ -7300,6 +7300,9 @@ class HermesCLI:
+         else:
+             _cprint("    (session only — add --global to persist)")
+ 
++        # Auto-apply any sampler preset bound to the new model alias.
++        self._apply_model_binding(result.new_model)
++
+     def _handle_model_picker_selection(self, persist_global: bool = False) -> None:
+         state = self._model_picker_state
+         if not state:
+@@ -7537,6 +7540,9 @@ class HermesCLI:
+         else:
+             _cprint("    (session only — add --global to persist)")
+ 
++        # Auto-apply any sampler preset bound to the new model alias.
++        self._apply_model_binding(result.new_model)
++
+     def _handle_codex_runtime(self, cmd_original: str) -> None:
+         """Handle /codex-runtime — toggle the codex app-server runtime opt-in.
+ 
+@@ -9513,6 +9519,20 @@ class HermesCLI:
+             self.sampler_config = load_current()
+             self.agent = None
+ 
++    def _apply_model_binding(self, model_alias: str) -> None:
++        """Called when /model switches. Auto-applies the preset bound to model_alias."""
++        from agent.sampler_state import apply_binding_for, save_current, load_current
++
++        bound = apply_binding_for(model_alias)
++        if bound is None:
++            return
++        save_current(bound)
++        self.sampler_config = load_current()
++        self.agent = None
++        _cprint(
++            f"  {_DIM}↳ Auto-applied bound preset for '{model_alias}'.{_RST}"
++        )
++
+     @property
+     def active_model_alias(self) -> str:
+         """Best-effort short alias of the currently active model."""
+diff --git a/tests/cli/test_sampler_command.py b/tests/cli/test_sampler_command.py
+index c1b85d1ad..8b4396f99 100644
+--- a/tests/cli/test_sampler_command.py
++++ b/tests/cli/test_sampler_command.py
+@@ -44,3 +44,24 @@ def test_handle_sampler_command_show_no_rebuild(monkeypatch):
+ 
+     HermesCLI._handle_sampler_command(cli, "/sampler")
+     assert cli.agent is not None  # not rebuilt
++
++
++def test_model_switch_applies_bound_preset(monkeypatch):
++    """When /model switches to a model with a binding, auto-apply that preset."""
++    from cli import HermesCLI
++    chat = _make_cli()
++
++    monkeypatch.setattr(
++        "agent.sampler_state.apply_binding_for",
++        lambda alias: SamplerConfig(temperature=0.6) if alias == "qwen3.6-27b" else None,
++    )
++    saved: dict = {}
++    monkeypatch.setattr("agent.sampler_state.save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr("agent.sampler_state.load_current",
++                        lambda: SamplerConfig(temperature=0.6))
++
++    HermesCLI._apply_model_binding(chat, "qwen3.6-27b")
++    assert saved["cfg"].temperature == 0.6
++    assert chat.sampler_config.temperature == 0.6
++    assert chat.agent is None
+-- 
+2.54.0
+

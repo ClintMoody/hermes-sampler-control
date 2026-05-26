@@ -1,0 +1,133 @@
+From c6ce1b8ef11e0fc541e6659b9a61d8289a403961 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:10:56 -0500
+Subject: [PATCH 09/17] feat(sampler): export/import preset YAML files
+
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index 93734d3fc..7445d80b6 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -386,3 +386,62 @@ def apply_binding_for(model_alias: str) -> "SamplerConfig | None":
+         )
+         return None
+     return presets[target_preset]
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# Export / Import (shareable preset files)
++# ──────────────────────────────────────────────────────────────────────────
++
++
++def export_preset(preset_name: str, path: str) -> None:
++    """Write a self-contained YAML for the named preset."""
++    import yaml as _yaml
++    from pathlib import Path as _Path
++
++    presets = load_presets()
++    if preset_name not in presets:
++        raise SamplerValidationError(
++            f"unknown preset '{preset_name}'. Known: {sorted(presets)}"
++        )
++
++    payload = {"preset": {"name": preset_name,
++                          "values": _config_to_dict(presets[preset_name])}}
++    out = _Path(path)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(_yaml.safe_dump(payload, sort_keys=False))
++
++
++def import_preset(path: str) -> str:
++    """Read a preset YAML file and persist it via save_preset.
++
++    Returns the preset name. Raises SamplerValidationError on any problem.
++    """
++    import yaml as _yaml
++    from pathlib import Path as _Path
++
++    p = _Path(path)
++    if not p.exists():
++        raise SamplerValidationError(f"file not found: {path}")
++
++    try:
++        data = _yaml.safe_load(p.read_text())
++    except _yaml.YAMLError as exc:
++        raise SamplerValidationError(f"invalid YAML in {path}: {exc}") from exc
++
++    if not isinstance(data, dict) or "preset" not in data:
++        raise SamplerValidationError(f"{path} does not contain a 'preset:' block")
++
++    preset = data["preset"]
++    if not isinstance(preset, dict):
++        raise SamplerValidationError(f"{path} 'preset:' must be a mapping")
++
++    name = preset.get("name")
++    values = preset.get("values")
++    if not isinstance(name, str) or not name.strip():
++        raise SamplerValidationError(f"{path} missing 'preset.name' string")
++    if not isinstance(values, dict):
++        raise SamplerValidationError(f"{path} missing 'preset.values' mapping")
++
++    cfg = validate_all([(k, v) for k, v in values.items()])
++    save_preset(name.strip(), cfg)
++    return name.strip()
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 6670481e4..637731220 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -306,3 +306,52 @@ def test_apply_binding_for_dangling_preset_returns_none_and_warns(monkeypatch, c
+     with caplog.at_level("WARNING"):
+         assert sampler_state.apply_binding_for("qwen3.6-27b") is None
+     assert any("deleted-preset" in r.message for r in caplog.records)
++
++
++def test_export_preset_writes_self_contained_yaml(tmp_path, monkeypatch):
++    monkeypatch.setattr(sampler_state, "load_presets",
++                        lambda: {"my-pre": SamplerConfig(temperature=0.42, top_k=7)})
++    out = tmp_path / "x.yaml"
++    sampler_state.export_preset("my-pre", str(out))
++    text = out.read_text()
++    assert "preset:" in text
++    assert "name: my-pre" in text
++    assert "temperature: 0.42" in text
++    assert "top_k: 7" in text
++
++
++def test_export_preset_unknown_raises(monkeypatch):
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    with pytest.raises(SamplerValidationError):
++        sampler_state.export_preset("nope", "/tmp/x.yaml")
++
++
++def test_import_preset_round_trip(tmp_path, monkeypatch):
++    src = tmp_path / "round.yaml"
++    src.write_text(
++        "preset:\n  name: rt\n  values:\n    temperature: 0.42\n    top_k: 7\n"
++    )
++    captured: dict = {}
++    monkeypatch.setattr(sampler_state, "save_preset",
++                        lambda name, cfg: captured.update({"name": name, "cfg": cfg}) or True)
++    name = sampler_state.import_preset(str(src))
++    assert name == "rt"
++    assert captured["name"] == "rt"
++    assert captured["cfg"].temperature == 0.42
++    assert captured["cfg"].top_k == 7
++
++
++def test_import_preset_rejects_invalid_yaml(tmp_path):
++    src = tmp_path / "bad.yaml"
++    src.write_text("not: a preset file\n")
++    with pytest.raises(SamplerValidationError):
++        sampler_state.import_preset(str(src))
++
++
++def test_import_preset_rejects_bad_values(tmp_path):
++    src = tmp_path / "bad.yaml"
++    src.write_text(
++        "preset:\n  name: x\n  values:\n    temperature: 99.9\n"
++    )
++    with pytest.raises(SamplerValidationError):
++        sampler_state.import_preset(str(src))
+-- 
+2.54.0
+

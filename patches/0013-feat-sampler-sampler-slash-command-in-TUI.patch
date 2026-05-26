@@ -1,0 +1,179 @@
+From 050780ea547178887a9600dfcf9988adee51bf1d Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:28:38 -0500
+Subject: [PATCH 13/17] feat(sampler): /sampler slash command in TUI
+
+Mirrors /reasoning: instance attr on Chat, dispatcher entry, agent
+rebuild on change. Display uses _cprint accent style. Passes
+sampler_config through every build_agent call site.
+
+diff --git a/cli.py b/cli.py
+index dcd971398..7d319063e 100644
+--- a/cli.py
++++ b/cli.py
+@@ -3026,6 +3026,9 @@ class HermesCLI:
+         self.reasoning_config = _parse_reasoning_config(
+             CLI_CONFIG["agent"].get("reasoning_effort", "")
+         )
++        # Sampler state — loaded from agent.sampler.current
++        from agent.sampler_state import load_current as _load_sampler
++        self.sampler_config = _load_sampler()
+         self.service_tier = _parse_service_tier_config(
+             CLI_CONFIG["agent"].get("service_tier", "")
+         )
+@@ -4833,6 +4836,7 @@ class HermesCLI:
+                 ephemeral_system_prompt=self.system_prompt if self.system_prompt else None,
+                 prefill_messages=self.prefill_messages or None,
+                 reasoning_config=self.reasoning_config,
++                sampler_config=self.sampler_config,
+                 service_tier=self.service_tier,
+                 request_overrides=request_overrides,
+                 providers_allowed=self._providers_only,
+@@ -8320,6 +8324,8 @@ class HermesCLI:
+             self._toggle_yolo()
+         elif canonical == "reasoning":
+             self._handle_reasoning_command(cmd_original)
++        elif canonical == "sampler":
++            self._handle_sampler_command(cmd_original)
+         elif canonical == "fast":
+             self._handle_fast_command(cmd_original)
+         elif canonical == "compress":
+@@ -8625,6 +8631,7 @@ class HermesCLI:
+                     platform="cli",
+                     session_db=self._session_db,
+                     reasoning_config=self.reasoning_config,
++                    sampler_config=self.sampler_config,
+                     service_tier=self.service_tier,
+                     request_overrides=turn_route.get("request_overrides"),
+                     providers_allowed=self._providers_only,
+@@ -9477,6 +9484,49 @@ class HermesCLI:
+         else:
+             _cprint(f"  {_ACCENT}✓ Reasoning effort set to '{arg}' (session only){_RST}")
+ 
++    def _handle_sampler_command(self, cmd: str):
++        """Handle /sampler — manage llama.cpp sampler params at runtime.
++
++        See agent/sampler_state.py for the full subcommand list.
++        """
++        from agent.sampler_state import dispatch as _sampler_dispatch
++
++        parts = cmd.strip().split()
++        args = parts[1:]  # drop the "/sampler" token
++
++        active_model = getattr(self, "active_model_alias", "") or ""
++        local_provider_active = bool(getattr(self, "local_provider_active", False))
++
++        result = _sampler_dispatch(
++            args,
++            active_model=active_model,
++            local_provider_active=local_provider_active,
++        )
++
++        # Print every line of the reply with the standard accent style.
++        for line in result.reply_text.split("\n"):
++            _cprint(f"  {_ACCENT}{line}{_RST}" if line else "")
++
++        if result.agent_rebuild_required:
++            # Reload current from disk and force agent re-init on next message.
++            from agent.sampler_state import load_current
++            self.sampler_config = load_current()
++            self.agent = None
++
++    @property
++    def active_model_alias(self) -> str:
++        """Best-effort short alias of the currently active model."""
++        return (CLI_CONFIG.get("model", {}) or {}).get("default", "") or ""
++
++    @property
++    def local_provider_active(self) -> bool:
++        """True iff active provider is 'custom' with a local base_url."""
++        from agent.model_metadata import is_local_endpoint
++        model_cfg = CLI_CONFIG.get("model", {}) or {}
++        if model_cfg.get("provider") != "custom":
++            return False
++        return is_local_endpoint(model_cfg.get("base_url", ""))
++
+     def _handle_busy_command(self, cmd: str):
+         """Handle /busy — control what Enter does while Hermes is working.
+ 
+diff --git a/hermes_cli/commands.py b/hermes_cli/commands.py
+index f58924862..6f61b3502 100644
+--- a/hermes_cli/commands.py
++++ b/hermes_cli/commands.py
+@@ -143,6 +143,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
+     CommandDef("reasoning", "Manage reasoning effort and display", "Configuration",
+                args_hint="[level|show|hide]",
+                subcommands=("none", "minimal", "low", "medium", "high", "xhigh", "show", "hide", "on", "off")),
++    CommandDef("sampler", "Manage llama.cpp sampler parameters at runtime", "Configuration",
++               args_hint="[temp|top_p|top_k|preset|...] [value]"),
+     CommandDef("fast", "Toggle fast mode — OpenAI Priority Processing / Anthropic Fast Mode (Normal/Fast)", "Configuration",
+                args_hint="[normal|fast|status]",
+                subcommands=("normal", "fast", "status", "on", "off")),
+diff --git a/tests/cli/test_cli_approval_ui.py b/tests/cli/test_cli_approval_ui.py
+index f086f27a9..c1787ed5a 100644
+--- a/tests/cli/test_cli_approval_ui.py
++++ b/tests/cli/test_cli_approval_ui.py
+@@ -50,6 +50,8 @@ def _make_background_cli_stub():
+     cli.enabled_toolsets = []
+     cli._session_db = None
+     cli.reasoning_config = {}
++    from agent.sampler_state import SamplerConfig
++    cli.sampler_config = SamplerConfig()
+     cli.service_tier = None
+     cli._providers_only = None
+     cli._providers_ignore = None
+diff --git a/tests/cli/test_sampler_command.py b/tests/cli/test_sampler_command.py
+new file mode 100644
+index 000000000..c1b85d1ad
+--- /dev/null
++++ b/tests/cli/test_sampler_command.py
+@@ -0,0 +1,46 @@
++"""TUI integration for /sampler."""
++from unittest.mock import MagicMock
++
++from agent.sampler_state import SamplerConfig
++
++
++def _make_cli():
++    from cli import HermesCLI
++    cli = MagicMock(spec=HermesCLI)
++    cli.sampler_config = SamplerConfig()
++    cli.agent = MagicMock()
++    cli.active_model_alias = "qwen3.6-27b"
++    cli.local_provider_active = True
++    return cli
++
++
++def test_handle_sampler_command_set_temp_rebuilds_agent(monkeypatch):
++    from cli import HermesCLI
++
++    cli = _make_cli()
++
++    saved = {}
++    monkeypatch.setattr("agent.sampler_state.save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr("agent.sampler_state.load_current", lambda: SamplerConfig(temperature=0.6))
++    monkeypatch.setattr("agent.sampler_state.load_presets", dict)
++    monkeypatch.setattr("agent.sampler_state.load_bindings", dict)
++
++    HermesCLI._handle_sampler_command(cli, "/sampler temp 0.6")
++    assert saved["cfg"].temperature == 0.6
++    assert cli.agent is None  # forced rebuild
++
++
++def test_handle_sampler_command_show_no_rebuild(monkeypatch):
++    from cli import HermesCLI
++
++    cli = _make_cli()
++    cli.agent = MagicMock()
++
++    monkeypatch.setattr("agent.sampler_state.load_current",
++                        lambda: SamplerConfig(temperature=0.6))
++    monkeypatch.setattr("agent.sampler_state.load_presets", dict)
++    monkeypatch.setattr("agent.sampler_state.load_bindings", dict)
++
++    HermesCLI._handle_sampler_command(cli, "/sampler")
++    assert cli.agent is not None  # not rebuilt
+-- 
+2.54.0
+

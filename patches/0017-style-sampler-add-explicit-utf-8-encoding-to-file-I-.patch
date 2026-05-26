@@ -1,0 +1,32 @@
+From d69ba5a4a843b27c12ab44efdca3acd000566cde Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:39:42 -0500
+Subject: [PATCH 17/17] style(sampler): add explicit utf-8 encoding to file I/O
+ (PLW1514)
+
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index 3ceda67c2..85b37283d 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -408,7 +408,7 @@ def export_preset(preset_name: str, path: str) -> None:
+                           "values": _config_to_dict(presets[preset_name])}}
+     out = _Path(path)
+     out.parent.mkdir(parents=True, exist_ok=True)
+-    out.write_text(_yaml.safe_dump(payload, sort_keys=False))
++    out.write_text(_yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+ 
+ 
+ def import_preset(path: str) -> str:
+@@ -424,7 +424,7 @@ def import_preset(path: str) -> str:
+         raise SamplerValidationError(f"file not found: {path}")
+ 
+     try:
+-        data = _yaml.safe_load(p.read_text())
++        data = _yaml.safe_load(p.read_text(encoding="utf-8"))
+     except _yaml.YAMLError as exc:
+         raise SamplerValidationError(f"invalid YAML in {path}: {exc}") from exc
+ 
+-- 
+2.54.0
+

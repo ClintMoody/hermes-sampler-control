@@ -1,0 +1,155 @@
+From e9bf3be943a78d88c9c54f01be0dbf2c0bc79a8e Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:37:00 -0500
+Subject: [PATCH 15/17] feat(sampler): /sampler Telegram command via
+ CommandHandler
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Same shared dispatch as TUI. setMyCommands pushes /sampler into the
+bot's autocomplete menu. All exceptions caught locally — polling loop
+never crashes on bad sampler input.
+
+diff --git a/gateway/platforms/telegram.py b/gateway/platforms/telegram.py
+index 1e3ac5728..5bacf61df 100644
+--- a/gateway/platforms/telegram.py
++++ b/gateway/platforms/telegram.py
+@@ -1441,7 +1441,23 @@ class TelegramAdapter(BasePlatformAdapter):
+             builder = builder.request(request).get_updates_request(get_updates_request)
+             self._app = builder.build()
+             self._bot = self._app.bot
+-            
++
++            # Populate bot_data with model context so /sampler Telegram handler
++            # can read the active model alias and whether we're talking to a local
++            # endpoint.  Note: if the user switches /model in the TUI mid-session
++            # these values won't update until the next gateway restart (v1 limitation).
++            try:
++                from cli import CLI_CONFIG as _cli_cfg
++                from agent.model_metadata import is_local_endpoint as _is_local
++                _model_cfg = _cli_cfg.get("model", {}) or {}
++                self._app.bot_data["active_model_alias"] = _model_cfg.get("default", "") or ""
++                self._app.bot_data["local_provider_active"] = (
++                    _model_cfg.get("provider") == "custom"
++                    and _is_local(_model_cfg.get("base_url", ""))
++                )
++            except Exception:
++                logger.debug("Could not pre-populate bot_data model fields; /sampler will use empty defaults")
++
+             # Register handlers
+             self._app.add_handler(TelegramMessageHandler(
+                 filters.TEXT & ~filters.COMMAND,
+@@ -1461,6 +1477,8 @@ class TelegramAdapter(BasePlatformAdapter):
+             ))
+             # Handle inline keyboard button callbacks (update prompts)
+             self._app.add_handler(CallbackQueryHandler(self._handle_callback_query))
++            # Sampler control — module-level function so CommandHandler can reference it directly
++            self._app.add_handler(CommandHandler("sampler", _handle_sampler_telegram))
+             
+             # Start polling — retry initialize() for transient TLS resets
+             try:
+@@ -5711,3 +5729,35 @@ class TelegramAdapter(BasePlatformAdapter):
+                 message_id,
+                 "\U0001f44d" if outcome == ProcessingOutcome.SUCCESS else "\U0001f44e",
+             )
++
++
++# ---------------------------------------------------------------------------
++# Module-level CommandHandler callback — must be a plain async function (not
++# a method) so python-telegram-bot can register it via CommandHandler().
++# ---------------------------------------------------------------------------
++
++async def _handle_sampler_telegram(update, context) -> None:
++    """Telegram /sampler — shares dispatch logic with TUI; replies with formatted text.
++
++    Uses the same ``agent.sampler_state.dispatch`` as the TUI slash command so
++    behaviour is identical regardless of which surface the user sends from.
++    Exceptions are caught locally; the polling loop is never disrupted by bad
++    sampler input.
++    """
++    from agent.sampler_state import dispatch as _sampler_dispatch
++
++    args = list(getattr(context, "args", []) or [])
++    bot_data = getattr(context, "bot_data", {}) or {}
++    active_model = bot_data.get("active_model_alias", "") or ""
++    local_provider_active = bool(bot_data.get("local_provider_active", False))
++
++    result = _sampler_dispatch(
++        args,
++        active_model=active_model,
++        local_provider_active=local_provider_active,
++    )
++
++    try:
++        await update.message.reply_text(result.reply_text)
++    except Exception:
++        logger.exception("Failed to send /sampler reply via Telegram")
+diff --git a/tests/gateway/test_telegram_sampler.py b/tests/gateway/test_telegram_sampler.py
+new file mode 100644
+index 000000000..b9588eb23
+--- /dev/null
++++ b/tests/gateway/test_telegram_sampler.py
+@@ -0,0 +1,59 @@
++"""Telegram /sampler command — shared dispatch with TUI."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++
++from agent.sampler_state import SamplerConfig
++
++
++@pytest.fixture
++def fake_update():
++    """Minimal Update stub with a text message."""
++    msg = MagicMock()
++    msg.reply_text = AsyncMock()
++    msg.text = "/sampler temp 0.6"
++    update = SimpleNamespace(message=msg, effective_user=SimpleNamespace(id=1))
++    return update
++
++
++@pytest.mark.asyncio
++async def test_telegram_sampler_command_set_temp(fake_update, monkeypatch):
++    from gateway.platforms.telegram import _handle_sampler_telegram
++
++    saved = {}
++    monkeypatch.setattr("agent.sampler_state.save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr("agent.sampler_state.load_current", lambda: SamplerConfig())
++    monkeypatch.setattr("agent.sampler_state.load_presets", dict)
++    monkeypatch.setattr("agent.sampler_state.load_bindings", dict)
++
++    ctx = SimpleNamespace(args=["temp", "0.6"],
++                          bot_data={"active_model_alias": "qwen3.6-27b",
++                                    "local_provider_active": True})
++
++    await _handle_sampler_telegram(fake_update, ctx)
++
++    fake_update.message.reply_text.assert_awaited_once()
++    reply = fake_update.message.reply_text.await_args.args[0]
++    assert "temperature" in reply or "Set" in reply
++    assert saved["cfg"].temperature == 0.6
++
++
++@pytest.mark.asyncio
++async def test_telegram_sampler_bad_input_replies_without_crashing(fake_update, monkeypatch):
++    from gateway.platforms.telegram import _handle_sampler_telegram
++
++    monkeypatch.setattr("agent.sampler_state.load_current", lambda: SamplerConfig())
++    monkeypatch.setattr("agent.sampler_state.load_presets", dict)
++    monkeypatch.setattr("agent.sampler_state.load_bindings", dict)
++
++    ctx = SimpleNamespace(args=["temp", "999"],
++                          bot_data={"active_model_alias": "x",
++                                    "local_provider_active": True})
++
++    await _handle_sampler_telegram(fake_update, ctx)
++
++    fake_update.message.reply_text.assert_awaited_once()
++    reply = fake_update.message.reply_text.await_args.args[0]
++    assert "0.0" in reply  # range hint
+-- 
+2.54.0
+

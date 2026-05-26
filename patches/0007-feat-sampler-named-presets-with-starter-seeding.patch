@@ -1,0 +1,197 @@
+From 38ccb3064ccb170019681a31a53dcfdc9daf1caf Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:08:47 -0500
+Subject: [PATCH 07/17] feat(sampler): named presets with starter seeding
+
+Five starter presets (thinking-general, thinking-coding, instruct,
+balanced, deterministic) seed on first run only. Reserved subcommand
+names blocked. One corrupt preset doesn't disable the rest.
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index 8b1eb7bf7..e01568b00 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -239,3 +239,92 @@ def clear_current() -> bool:
+     """Remove agent.sampler.current; presets and bindings preserved."""
+     with _config_lock:
+         return _write_config_value("agent.sampler.current", None)
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# Presets
++# ──────────────────────────────────────────────────────────────────────────
++
++_RESERVED_PRESET_NAMES = frozenset({
++    "reset", "help", "set", "load", "save", "delete", "presets",
++    "bind", "unbind", "bindings", "export", "import",
++})
++
++
++# Starter presets — seeded on first run only. Names are model-agnostic on
++# purpose so they remain useful when the user swaps models.
++DEFAULT_PRESETS: dict = {
++    "thinking-general": SamplerConfig(
++        temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
++        presence_penalty=0.0, repeat_penalty=1.0,
++    ),
++    "thinking-coding": SamplerConfig(
++        temperature=0.6, top_p=0.95, top_k=20, min_p=0.0,
++        presence_penalty=0.0, repeat_penalty=1.0,
++    ),
++    "instruct": SamplerConfig(
++        temperature=0.7, top_p=0.80, top_k=20, min_p=0.0,
++        presence_penalty=1.5, repeat_penalty=1.0,
++    ),
++    "balanced": SamplerConfig(
++        temperature=0.8, top_p=0.95, top_k=40, min_p=0.05,
++    ),
++    "deterministic": SamplerConfig(temperature=0.0),
++}
++
++
++def _validate_preset_name(name: str) -> str:
++    stripped = (name or "").strip()
++    if not stripped:
++        raise SamplerValidationError("preset name cannot be empty")
++    if stripped.lower() in _RESERVED_PRESET_NAMES:
++        raise SamplerValidationError(
++            f"'{stripped}' is a reserved subcommand name; pick another"
++        )
++    return stripped
++
++
++def load_presets() -> dict[str, SamplerConfig]:
++    """Return all saved presets. Seeds DEFAULT_PRESETS on first run only.
++
++    Any individually corrupt preset is dropped with a warning; others still load.
++    """
++    block = _read_config_block("agent.sampler") or {}
++    raw = block.get("presets") if isinstance(block, dict) else None
++
++    if raw is None:
++        # First run: seed and return defaults.
++        with _config_lock:
++            for name, cfg in DEFAULT_PRESETS.items():
++                _write_config_value(f"agent.sampler.presets.{name}", _config_to_dict(cfg))
++        return dict(DEFAULT_PRESETS)
++
++    if not isinstance(raw, dict):
++        logger.warning("agent.sampler.presets is not a mapping; ignoring")
++        return {}
++
++    result: dict[str, SamplerConfig] = {}
++    for name, data in raw.items():
++        if not isinstance(data, dict):
++            logger.warning("Preset %r is not a mapping; skipping", name)
++            continue
++        cfg = _config_from_dict(data)
++        if cfg is None:
++            logger.warning("Preset %r failed validation; skipping", name)
++            continue
++        result[name] = cfg
++    return result
++
++
++def save_preset(name: str, cfg: SamplerConfig) -> bool:
++    name = _validate_preset_name(name)
++    with _config_lock:
++        return _write_config_value(f"agent.sampler.presets.{name}", _config_to_dict(cfg))
++
++
++def delete_preset(name: str) -> bool:
++    name = (name or "").strip()
++    if not name:
++        raise SamplerValidationError("preset name cannot be empty")
++    with _config_lock:
++        return _write_config_value(f"agent.sampler.presets.{name}", None)
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 8e482b950..0f9f61470 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -11,6 +11,10 @@ from agent.sampler_state import (
+ )
+ 
+ 
++RESERVED = {"reset", "help", "set", "load", "save", "delete", "presets",
++            "bind", "unbind", "bindings", "export", "import"}
++
++
+ def test_sampler_config_is_frozen():
+     cfg = SamplerConfig(temperature=0.6)
+     try:
+@@ -177,3 +181,72 @@ def test_clear_current_writes_empty(monkeypatch):
+                         lambda key, val: written.setdefault(key, val) or True)
+     assert sampler_state.clear_current() is True
+     assert written["agent.sampler.current"] is None
++
++
++def test_load_presets_seeds_starters_on_first_run(monkeypatch):
++    block: dict = {}
++    written: dict = {}
++
++    def read(key):
++        return block.get("agent.sampler")
++
++    def write(key, val):
++        # save_preset writes to "agent.sampler.presets.<name>" — track them
++        written[key] = val
++        block.setdefault("agent.sampler", {}).setdefault("presets", {})
++        if key.startswith("agent.sampler.presets."):
++            name = key.removeprefix("agent.sampler.presets.")
++            if val is None:
++                block["agent.sampler"]["presets"].pop(name, None)
++            else:
++                block["agent.sampler"]["presets"][name] = val
++        return True
++
++    monkeypatch.setattr(sampler_state, "_read_config_block", read)
++    monkeypatch.setattr(sampler_state, "_write_config_value", write)
++
++    presets = sampler_state.load_presets()
++    assert "thinking-coding" in presets
++    assert presets["thinking-coding"].temperature == 0.6
++    assert "balanced" in presets
++    assert "deterministic" in presets
++
++
++def test_load_presets_does_not_reseed_when_user_has_presets(monkeypatch):
++    block = {"agent.sampler": {"presets": {"mine": {"temperature": 0.4}}}}
++
++    def read(key):
++        return block.get("agent.sampler")
++
++    monkeypatch.setattr(sampler_state, "_read_config_block", read)
++    monkeypatch.setattr(sampler_state, "_write_config_value",
++                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not write")))
++
++    presets = sampler_state.load_presets()
++    assert set(presets.keys()) == {"mine"}
++    assert presets["mine"].temperature == 0.4
++
++
++def test_save_preset_rejects_reserved_name():
++    for name in RESERVED:
++        with pytest.raises(SamplerValidationError):
++            sampler_state.save_preset(name, SamplerConfig(temperature=0.6))
++
++
++def test_save_preset_rejects_empty_name():
++    with pytest.raises(SamplerValidationError):
++        sampler_state.save_preset("", SamplerConfig(temperature=0.6))
++    with pytest.raises(SamplerValidationError):
++        sampler_state.save_preset("   ", SamplerConfig(temperature=0.6))
++
++
++def test_save_and_delete_preset(monkeypatch):
++    written: dict = {}
++    monkeypatch.setattr(sampler_state, "_write_config_value",
++                        lambda key, val: written.update({key: val}) or True)
++    cfg = SamplerConfig(temperature=0.7, top_p=0.9)
++    assert sampler_state.save_preset("my-creative", cfg) is True
++    assert written["agent.sampler.presets.my-creative"] == {"temperature": 0.7, "top_p": 0.9}
++
++    assert sampler_state.delete_preset("my-creative") is True
++    assert written["agent.sampler.presets.my-creative"] is None
+-- 
+2.54.0
+

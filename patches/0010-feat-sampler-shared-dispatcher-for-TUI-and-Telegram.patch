@@ -1,0 +1,358 @@
+From 07d2cdf68ff405a2fa0f3ce0becc8b514c62e499 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:13:08 -0500
+Subject: [PATCH 10/17] feat(sampler): shared dispatcher for TUI and Telegram
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Single entry point: dispatch(args, active_model, local_provider_active)
+returns DispatchResult{reply_text, agent_rebuild_required}. Catches all
+exceptions locally — callers can blindly forward reply text without
+crashing. Subcommands: set, load, save, delete, presets, bind, unbind,
+bindings, reset, export, import, help, plus the bare /sampler <p> <v>
+shorthand.
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index 7445d80b6..3ceda67c2 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -445,3 +445,229 @@ def import_preset(path: str) -> str:
+     cfg = validate_all([(k, v) for k, v in values.items()])
+     save_preset(name.strip(), cfg)
+     return name.strip()
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# Shared dispatcher — TUI and Telegram both call this
++# ──────────────────────────────────────────────────────────────────────────
++
++from dataclasses import dataclass as _dc
++
++
++@_dc(frozen=True)
++class DispatchResult:
++    reply_text: str
++    agent_rebuild_required: bool
++
++
++def _format_show(current: SamplerConfig, presets: dict, bindings: dict,
++                 active_model: str, local_provider_active: bool) -> str:
++    if local_provider_active:
++        header = f"Sampler (active on: {active_model} via local llama.cpp):"
++    else:
++        header = f"Sampler (DORMANT — active provider does not use it):"
++
++    lines = [header]
++    set_count = 0
++    for f in fields(SamplerConfig):
++        v = getattr(current, f.name)
++        if v is not None:
++            lines.append(f"  {f.name:<20} {v}")
++            set_count += 1
++    if set_count == 0:
++        lines.append("  (no values set — llama-server defaults in effect)")
++    else:
++        lines.append("  (others use llama-server defaults)")
++
++    bound = bindings.get(active_model)
++    if bound:
++        lines.append("")
++        lines.append(f"Bound preset for {active_model}: {bound} (auto-applies on /model)")
++    if presets:
++        lines.append(f"Saved presets: {', '.join(sorted(presets))}")
++    lines.append(
++        "Usage: /sampler <param> <value>  |  /sampler load <preset>  |  "
++        "/sampler bind <preset>  |  /sampler help"
++    )
++    if not local_provider_active:
++        lines.append("Sampler reactivates when you /model back to a local model.")
++    return "\n".join(lines)
++
++
++_HELP_TEXT = (
++    "Sampler parameters:\n"
++    "  temperature      0.0–5.0   (alias: temp)\n"
++    "  top_p            0.0–1.0   (alias: topp, top-p)\n"
++    "  top_k            0–1000    (alias: topk, top-k)\n"
++    "  min_p            0.0–1.0   (alias: minp, min-p)\n"
++    "  repeat_penalty   0.0–5.0   (alias: repeat, rp)\n"
++    "  presence_penalty -2.0–2.0  (alias: presence, pp)\n"
++    "  frequency_penalty -2.0–2.0 (alias: frequency, fp)\n"
++    "  mirostat         0, 1, or 2\n"
++    "  mirostat_tau     0.0–10.0  (alias: tau)\n"
++    "  mirostat_eta     0.0–1.0   (alias: eta)\n"
++    "  xtc_probability  0.0–1.0\n"
++    "  xtc_threshold    0.0–1.0\n"
++    "  dry_multiplier   0.0–5.0\n"
++    "  dry_base         1.0–4.0\n"
++    "  dry_allowed_length 1–20\n"
++    "  seed             any int (-1 = random)\n"
++    "\n"
++    "Subcommands: set, load, save, delete, presets, bind, unbind, bindings,\n"
++    "             reset, export, import, help"
++)
++
++
++def dispatch(args: list[str], *, active_model: str,
++             local_provider_active: bool) -> DispatchResult:
++    """Parse /sampler args, mutate state, return formatted reply.
++
++    All exceptions caught locally; never raises. Callers (TUI/Telegram) just
++    print/reply with result.reply_text and rebuild the agent if
++    result.agent_rebuild_required is True.
++    """
++    try:
++        return _dispatch_inner(args, active_model=active_model,
++                               local_provider_active=local_provider_active)
++    except SamplerValidationError as exc:
++        return DispatchResult(f"(._.) {exc}", agent_rebuild_required=False)
++    except Exception as exc:
++        logger.exception("Unhandled error in /sampler dispatch")
++        return DispatchResult(
++            f"(._.) internal error: {exc}", agent_rebuild_required=False
++        )
++
++
++def _dispatch_inner(args: list[str], *, active_model: str,
++                    local_provider_active: bool) -> DispatchResult:
++    current = load_current()
++    presets = load_presets()
++    bindings = load_bindings()
++
++    # No args → show
++    if not args:
++        return DispatchResult(
++            _format_show(current, presets, bindings, active_model, local_provider_active),
++            agent_rebuild_required=False,
++        )
++
++    sub = args[0].lower()
++    rest = args[1:]
++
++    if sub == "help":
++        return DispatchResult(_HELP_TEXT, agent_rebuild_required=False)
++
++    if sub == "reset":
++        clear_current()
++        return DispatchResult(
++            "Sampler reset → llama-server defaults restored.",
++            agent_rebuild_required=True,
++        )
++
++    if sub == "presets":
++        if not presets:
++            return DispatchResult("(no presets saved)", agent_rebuild_required=False)
++        lines = ["Saved presets:"]
++        for name in sorted(presets):
++            lines.append(f"  {name}: {_config_to_dict(presets[name])}")
++        return DispatchResult("\n".join(lines), agent_rebuild_required=False)
++
++    if sub == "bindings":
++        if not bindings:
++            return DispatchResult("(no model bindings)", agent_rebuild_required=False)
++        lines = ["Model bindings:"]
++        for alias, preset in sorted(bindings.items()):
++            lines.append(f"  {alias} → {preset}")
++        return DispatchResult("\n".join(lines), agent_rebuild_required=False)
++
++    if sub == "load":
++        if len(rest) != 1:
++            raise SamplerValidationError("usage: /sampler load <preset>")
++        target = rest[0]
++        if target not in presets:
++            raise SamplerValidationError(
++                f"unknown preset '{target}'. Known: {sorted(presets)}"
++            )
++        save_current(presets[target])
++        return DispatchResult(f"Applied preset '{target}'.", agent_rebuild_required=True)
++
++    if sub == "save":
++        if len(rest) != 1:
++            raise SamplerValidationError("usage: /sampler save <preset>")
++        save_preset(rest[0], current)
++        return DispatchResult(
++            f"Saved current values as preset '{rest[0]}'.", agent_rebuild_required=False
++        )
++
++    if sub == "delete":
++        if len(rest) != 1:
++            raise SamplerValidationError("usage: /sampler delete <preset>")
++        if rest[0] not in presets:
++            raise SamplerValidationError(f"unknown preset '{rest[0]}'")
++        delete_preset(rest[0])
++        return DispatchResult(f"Deleted preset '{rest[0]}'.", agent_rebuild_required=False)
++
++    if sub == "bind":
++        if len(rest) == 1:
++            preset, target_model = rest[0], active_model
++        elif len(rest) == 2:
++            preset, target_model = rest[0], rest[1]
++        else:
++            raise SamplerValidationError("usage: /sampler bind <preset> [model-alias]")
++        if preset not in presets:
++            raise SamplerValidationError(
++                f"unknown preset '{preset}'. Known: {sorted(presets)}"
++            )
++        set_binding(target_model, preset)
++        return DispatchResult(
++            f"Bound preset '{preset}' to model '{target_model}'.",
++            agent_rebuild_required=False,
++        )
++
++    if sub == "unbind":
++        target_model = rest[0] if rest else active_model
++        clear_binding(target_model)
++        return DispatchResult(
++            f"Removed binding for model '{target_model}'.",
++            agent_rebuild_required=False,
++        )
++
++    if sub == "export":
++        if len(rest) not in (1, 2):
++            raise SamplerValidationError("usage: /sampler export <preset> [path]")
++        preset = rest[0]
++        path = rest[1] if len(rest) == 2 else f"{preset}.sampler.yaml"
++        export_preset(preset, path)
++        return DispatchResult(f"Exported '{preset}' → {path}", agent_rebuild_required=False)
++
++    if sub == "import":
++        if len(rest) != 1:
++            raise SamplerValidationError("usage: /sampler import <path>")
++        name = import_preset(rest[0])
++        return DispatchResult(
++            f"Imported preset '{name}' from {rest[0]}", agent_rebuild_required=False
++        )
++
++    if sub == "set":
++        if len(rest) == 0 or len(rest) % 2 != 0:
++            raise SamplerValidationError(
++                "usage: /sampler set <param> <value> [<param> <value> ...]"
++            )
++        pairs = list(zip(rest[0::2], rest[1::2]))
++        new_cfg = validate_all(pairs, base=current)
++        save_current(new_cfg)
++        return DispatchResult(
++            f"Updated {len(pairs)} param(s).", agent_rebuild_required=True
++        )
++
++    # Default: treat as `/sampler <param> <value>`
++    if len(args) != 2:
++        raise SamplerValidationError(
++            f"unknown subcommand or bad usage: {' '.join(args)!r}. "
++            "Try /sampler help"
++        )
++    new_cfg = validate_all([(args[0], args[1])], base=current)
++    save_current(new_cfg)
++    return DispatchResult(
++        f"Set {args[0]} = {args[1]}.", agent_rebuild_required=True
++    )
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 637731220..333ef143a 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -8,6 +8,8 @@ from agent.sampler_state import (
+     validate_field,
+     validate_all,
+     to_api_kwargs,
++    dispatch,
++    DispatchResult,
+ )
+ 
+ 
+@@ -355,3 +357,92 @@ def test_import_preset_rejects_bad_values(tmp_path):
+     )
+     with pytest.raises(SamplerValidationError):
+         sampler_state.import_preset(str(src))
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# Dispatcher tests
++# ──────────────────────────────────────────────────────────────────────────
++
++
++def test_dispatch_show_current(monkeypatch):
++    monkeypatch.setattr(sampler_state, "load_current",
++                        lambda: SamplerConfig(temperature=0.6, top_p=0.95))
++    monkeypatch.setattr(sampler_state, "load_presets",
++                        lambda: {"a": SamplerConfig(), "b": SamplerConfig()})
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch([], active_model="qwen3.6-27b", local_provider_active=True)
++    assert result.agent_rebuild_required is False
++    assert "0.6" in result.reply_text
++    assert "qwen3.6-27b" in result.reply_text
++    assert "a" in result.reply_text and "b" in result.reply_text
++
++
++def test_dispatch_set_one_field(monkeypatch):
++    saved: dict = {}
++    monkeypatch.setattr(sampler_state, "load_current", lambda: SamplerConfig())
++    monkeypatch.setattr(sampler_state, "save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch(["temp", "0.6"], active_model="x", local_provider_active=True)
++    assert result.agent_rebuild_required is True
++    assert saved["cfg"].temperature == 0.6
++
++
++def test_dispatch_set_multiple_atomic(monkeypatch):
++    saved: dict = {}
++    monkeypatch.setattr(sampler_state, "load_current", lambda: SamplerConfig())
++    monkeypatch.setattr(sampler_state, "save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch(["set", "temp", "0.6", "top_p", "0.9"],
++                      active_model="x", local_provider_active=True)
++    assert result.agent_rebuild_required is True
++    assert saved["cfg"].temperature == 0.6
++    assert saved["cfg"].top_p == 0.9
++
++
++def test_dispatch_reset(monkeypatch):
++    cleared: dict = {}
++    monkeypatch.setattr(sampler_state, "load_current",
++                        lambda: SamplerConfig(temperature=0.6))
++    monkeypatch.setattr(sampler_state, "clear_current",
++                        lambda: cleared.setdefault("did", True) or True)
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch(["reset"], active_model="x", local_provider_active=True)
++    assert result.agent_rebuild_required is True
++    assert cleared.get("did") is True
++
++
++def test_dispatch_load_preset(monkeypatch):
++    saved: dict = {}
++    monkeypatch.setattr(sampler_state, "load_current", lambda: SamplerConfig())
++    monkeypatch.setattr(sampler_state, "load_presets",
++                        lambda: {"coding": SamplerConfig(temperature=0.6, top_k=20)})
++    monkeypatch.setattr(sampler_state, "save_current",
++                        lambda cfg: saved.update({"cfg": cfg}) or True)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch(["load", "coding"], active_model="x", local_provider_active=True)
++    assert result.agent_rebuild_required is True
++    assert saved["cfg"].temperature == 0.6
++    assert saved["cfg"].top_k == 20
++
++
++def test_dispatch_dormant_provider_warning(monkeypatch):
++    monkeypatch.setattr(sampler_state, "load_current",
++                        lambda: SamplerConfig(temperature=0.6))
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch([], active_model="claude-opus", local_provider_active=False)
++    assert "DORMANT" in result.reply_text or "dormant" in result.reply_text
++
++
++def test_dispatch_bad_input_reply_no_rebuild(monkeypatch):
++    monkeypatch.setattr(sampler_state, "load_current", lambda: SamplerConfig())
++    monkeypatch.setattr(sampler_state, "load_presets", dict)
++    monkeypatch.setattr(sampler_state, "load_bindings", dict)
++    result = dispatch(["temp", "999"], active_model="x", local_provider_active=True)
++    assert result.agent_rebuild_required is False
++    assert "0.0" in result.reply_text  # range hint
+-- 
+2.54.0
+

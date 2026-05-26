@@ -1,0 +1,148 @@
+From 250aaa94835ec895ab5cfbe10bacf503c28b2581 Mon Sep 17 00:00:00 2001
+From: Clint Moody <clintm@users.noreply.github.com>
+Date: Tue, 26 May 2026 01:01:10 -0500
+Subject: [PATCH 02/17] feat(sampler): add validate_field with bounds and
+ aliases
+
+Per-param type coercion, range/enum checks, and the canonical alias
+map (temp -> temperature, topp -> top_p, etc.). Errors carry
+user-facing messages.
+
+diff --git a/agent/sampler_state.py b/agent/sampler_state.py
+index b339b3bd6..fa8312b60 100644
+--- a/agent/sampler_state.py
++++ b/agent/sampler_state.py
+@@ -30,3 +30,91 @@ class SamplerConfig:
+     dry_base: Optional[float] = None
+     dry_allowed_length: Optional[int] = None
+     seed: Optional[int] = None
++
++
++# ──────────────────────────────────────────────────────────────────────────
++# Validation
++# ──────────────────────────────────────────────────────────────────────────
++
++
++class SamplerValidationError(ValueError):
++    """Raised when /sampler input fails validation. Message is user-facing."""
++
++
++# canonical_name -> (python_type, min_inclusive, max_inclusive_or_None_for_enum, enum_values_or_None)
++_FIELD_SPECS: dict = {
++    "temperature":        (float, 0.0, 5.0, None),
++    "top_p":              (float, 0.0, 1.0, None),
++    "top_k":              (int,   0,   1000, None),
++    "min_p":              (float, 0.0, 1.0, None),
++    "repeat_penalty":     (float, 0.0, 5.0, None),
++    "presence_penalty":   (float, -2.0, 2.0, None),
++    "frequency_penalty":  (float, -2.0, 2.0, None),
++    "mirostat":           (int,   None, None, {0, 1, 2}),
++    "mirostat_tau":       (float, 0.0, 10.0, None),
++    "mirostat_eta":       (float, 0.0, 1.0, None),
++    "xtc_probability":    (float, 0.0, 1.0, None),
++    "xtc_threshold":      (float, 0.0, 1.0, None),
++    "dry_multiplier":     (float, 0.0, 5.0, None),
++    "dry_base":           (float, 1.0, 4.0, None),
++    "dry_allowed_length": (int,   1,   20, None),
++    "seed":               (int,   None, None, None),  # any int; -1 = random
++}
++
++
++_ALIASES: dict = {
++    "temp": "temperature",
++    "topp": "top_p", "top-p": "top_p",
++    "topk": "top_k", "top-k": "top_k",
++    "minp": "min_p", "min-p": "min_p",
++    "repeat": "repeat_penalty", "rp": "repeat_penalty",
++    "presence": "presence_penalty", "pp": "presence_penalty",
++    "frequency": "frequency_penalty", "fp": "frequency_penalty",
++    "tau": "mirostat_tau", "mirostat-tau": "mirostat_tau",
++    "eta": "mirostat_eta", "mirostat-eta": "mirostat_eta",
++}
++
++
++def _resolve_name(name: str) -> str:
++    canonical = _ALIASES.get(name.lower(), name.lower())
++    if canonical not in _FIELD_SPECS:
++        raise SamplerValidationError(
++            f"unknown sampler param: '{name}'. Try /sampler help for the full list."
++        )
++    return canonical
++
++
++def validate_field(name: str, raw_value) -> tuple[str, "float | int"]:
++    """Resolve alias, coerce type, range-check. Returns (canonical_name, typed_value).
++
++    Raises SamplerValidationError with a user-readable message on any failure.
++    """
++    canonical = _resolve_name(name)
++    py_type, lo, hi, enum = _FIELD_SPECS[canonical]
++
++    try:
++        if py_type is int:
++            value = int(str(raw_value))
++        else:
++            value = float(str(raw_value))
++    except (ValueError, TypeError):
++        raise SamplerValidationError(
++            f"{canonical} must be a number, got: {raw_value!r}"
++        )
++
++    if enum is not None:
++        if value not in enum:
++            raise SamplerValidationError(
++                f"{canonical} must be one of {sorted(enum)}, got {value}"
++            )
++        return canonical, value
++
++    if lo is not None and value < lo:
++        raise SamplerValidationError(
++            f"{canonical} must be in {lo}–{hi}, got {value}"
++        )
++    if hi is not None and value > hi:
++        raise SamplerValidationError(
++            f"{canonical} must be in {lo}–{hi}, got {value}"
++        )
++    return canonical, value
+diff --git a/tests/agent/test_sampler_state.py b/tests/agent/test_sampler_state.py
+index 86ba03cf9..8e45e7178 100644
+--- a/tests/agent/test_sampler_state.py
++++ b/tests/agent/test_sampler_state.py
+@@ -42,3 +42,34 @@ def test_sampler_config_accepts_all_params():
+     )
+     assert cfg.temperature == 0.6
+     assert cfg.seed == 42
++
++
++from agent.sampler_state import validate_field, SamplerValidationError
++import pytest
++
++
++def test_validate_field_temperature_in_range():
++    assert validate_field("temperature", "0.6") == ("temperature", 0.6)
++    assert validate_field("temperature", "0.0") == ("temperature", 0.0)
++    assert validate_field("temperature", "5.0") == ("temperature", 5.0)
++
++
++def test_validate_field_temperature_out_of_range():
++    with pytest.raises(SamplerValidationError) as exc:
++        validate_field("temperature", "12.0")
++    assert "0.0" in str(exc.value) and "5.0" in str(exc.value)
++
++
++def test_validate_field_temperature_alias_temp():
++    assert validate_field("temp", "0.6") == ("temperature", 0.6)
++
++
++def test_validate_field_unknown_param():
++    with pytest.raises(SamplerValidationError) as exc:
++        validate_field("nope", "1.0")
++    assert "unknown" in str(exc.value).lower()
++
++
++def test_validate_field_non_numeric_value():
++    with pytest.raises(SamplerValidationError):
++        validate_field("temperature", "hot")
+-- 
+2.54.0
+
